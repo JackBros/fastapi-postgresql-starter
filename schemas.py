@@ -42,9 +42,20 @@ class UserMeResponse(BaseModel):
     remaining_ai_credits: int
 
 
-class SubscriptionSyncRequest(BaseModel):
-    is_pro: bool
-    provider_id: Optional[str] = None
+class RevenueCatEvent(BaseModel):
+    type: str
+    app_user_id: Optional[str] = None
+    original_app_user_id: Optional[str] = None
+    aliases: list[str] = []
+
+    model_config = ConfigDict(extra="allow")
+
+
+class RevenueCatWebhookPayload(BaseModel):
+    api_version: Optional[str] = None
+    event: RevenueCatEvent
+
+    model_config = ConfigDict(extra="allow")
 
 
 class WorkoutResponse(WorkoutSet):

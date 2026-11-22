@@ -2,7 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from database import Base, engine
-from routers import ai, users, workouts
+from routers import ai, users, webhooks, workouts
 
 Base.metadata.create_all(bind=engine)
 
@@ -35,6 +35,7 @@ app.add_middleware(
 app.include_router(workouts.router)
 app.include_router(users.router)
 app.include_router(ai.router)
+app.include_router(webhooks.router)
 
 
 @app.get("/")

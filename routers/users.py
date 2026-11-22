@@ -7,7 +7,6 @@ from models import DBUser, DBWorkout
 from schemas import (
     DAILY_FREE_AI_LIMIT,
     PRO_UNLIMITED_CREDITS,
-    SubscriptionSyncRequest,
     Token,
     UserCreate,
     UserMeResponse,
@@ -71,25 +70,6 @@ def get_current_user_profile(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Kullanıcı bulunamadı."
         )
-    return _build_user_me_response(user)
-
-
-@router.post("/subscription/sync", response_model=UserMeResponse)
-def sync_subscription(
-    payload: SubscriptionSyncRequest,
-    db: Session = Depends(get_db),
-    current_user_id: int = Depends(get_current_user_id),
-):
-    user = db.query(DBUser).filter(DBUser.id == current_user_id).first()
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Kullanıcı bulunamadı."
-        )
-
-    user.is_pro = payload.is_pro
-    db.commit()
-    db.refresh(user)
     return _build_user_me_response(user)
 
 
