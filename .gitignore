@@ -2,3 +2,8 @@ venv/
 .env
 mobile_app/
 __pycache__/
+
+# Keystore & Signing
+*.jks
+*.keystore
+key.properties
