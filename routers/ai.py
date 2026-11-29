@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import json
+import math
 import os
 from typing import TypeVar
 from dotenv import load_dotenv
@@ -29,6 +30,11 @@ router = APIRouter(
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
+AI_COOLDOWN_SECONDS = int(os.getenv("AI_COOLDOWN_SECONDS", "30"))
+PRO_DAILY_AI_LIMIT = int(os.getenv("PRO_DAILY_AI_LIMIT", "15"))
+MIN_WORKOUTS_FOR_ANALYSIS = 3
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+
 
 def _get_user_or_404(db: Session, user_id: int) -> DBUser:
     user = db.query(DBUser).filter(DBUser.id == user_id).first()
@@ -40,36 +46,87 @@ def _get_user_or_404(db: Session, user_id: int) -> DBUser:
     return user
 
 
-def _check_ai_quota(user: DBUser, db: Session) -> None:
-    """Enforce freemium daily quota: unlimited for Pro, max 2/day for free users."""
-    if user.is_pro:
+def _check_ai_quota(
+    user: DBUser,
+    db: Session,
+    *,
+    require_pro: bool = False,
+) -> None:
+    """Enforce subscription & fair-use caps without touching cooldown timestamp.
+
+    - Free users (`is_pro == False`):
+      - Pro-only endpoints (e.g. Plan Builder) require PRO (`402 FREE_AI_LIMIT_REACHED`).
+      - Lifetime free trial limit of `DAILY_FREE_AI_LIMIT` (2) via `ai_usage_count`
+        (never reset on new day).
+    - Pro users (`is_pro == True`):
+      - Daily fair-use cap of `PRO_DAILY_AI_LIMIT` (default 15/day UTC) via
+        `pro_daily_ai_count` & `pro_daily_ai_date`, raising `429 PRO_DAILY_LIMIT_REACHED`.
+    """
+    if not user.is_pro:
+        if require_pro:
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail="FREE_AI_LIMIT_REACHED",
+            )
+        if (user.ai_usage_count or 0) >= DAILY_FREE_AI_LIMIT:
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail="FREE_AI_LIMIT_REACHED",
+            )
         return
 
     today = datetime.now(timezone.utc).date()
-    if user.ai_usage_date != today:
-        user.ai_usage_count = 0
-        user.ai_usage_date = today
+    if user.pro_daily_ai_date != today:
+        user.pro_daily_ai_count = 0
+        user.pro_daily_ai_date = today
         db.commit()
         db.refresh(user)
 
-    if user.ai_usage_count >= DAILY_FREE_AI_LIMIT:
+    if (user.pro_daily_ai_count or 0) >= PRO_DAILY_AI_LIMIT:
         raise HTTPException(
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail="FREE_AI_LIMIT_REACHED",
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="PRO_DAILY_LIMIT_REACHED",
         )
 
 
-def _consume_ai_quota(user: DBUser, db: Session) -> None:
-    """Record 1 AI credit usage only after Gemini succeeds."""
-    if user.is_pro:
+def _assert_cooldown_elapsed(user: DBUser) -> None:
+    """Enforce per-user anti-spam cooldown before calling Gemini."""
+    if user.last_ai_request_at is None:
         return
 
+    now = datetime.now(timezone.utc)
+    last_ts = user.last_ai_request_at
+    if last_ts.tzinfo is None:
+        last_ts = last_ts.replace(tzinfo=timezone.utc)
+    elapsed = (now - last_ts).total_seconds()
+    if elapsed < AI_COOLDOWN_SECONDS:
+        retry_after = max(1, math.ceil(AI_COOLDOWN_SECONDS - elapsed))
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="AI_COOLDOWN_ACTIVE",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+def _stamp_ai_request(user: DBUser, db: Session) -> None:
+    """Immediately persist `last_ai_request_at` prior to Gemini call to block parallel bots."""
+    user.last_ai_request_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(user)
+
+
+def _consume_ai_quota(user: DBUser, db: Session) -> None:
+    """Increment the appropriate usage counter only after Gemini returns a valid response."""
     today = datetime.now(timezone.utc).date()
-    if user.ai_usage_date != today:
-        user.ai_usage_count = 1
-        user.ai_usage_date = today
+    if user.is_pro:
+        if user.pro_daily_ai_date != today:
+            user.pro_daily_ai_count = 1
+            user.pro_daily_ai_date = today
+        else:
+            user.pro_daily_ai_count = (user.pro_daily_ai_count or 0) + 1
     else:
-        user.ai_usage_count += 1
+        user.ai_usage_count = (user.ai_usage_count or 0) + 1
+        user.ai_usage_date = today
 
     db.commit()
     db.refresh(user)
@@ -88,8 +145,30 @@ def _get_gemini_client_and_model(language: str) -> tuple[genai.Client, str]:
             detail=detail,
         )
 
-    model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    model_name = (
+        os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
+        or DEFAULT_GEMINI_MODEL
+    )
     return genai.Client(api_key=api_key), model_name
+
+
+def _build_generation_config(
+    model_name: str,
+    response_schema: type[BaseModel],
+) -> types.GenerateContentConfig:
+    """Build cost-controlled GenerateContentConfig with model-aware ThinkingConfig
+    and capped output tokens (no deprecated temperature/top_p/top_k parameters)."""
+    if model_name.lower().startswith("gemini-2.5"):
+        thinking_config = types.ThinkingConfig(thinking_budget=0)
+    else:
+        thinking_config = types.ThinkingConfig(thinking_level="minimal")
+
+    return types.GenerateContentConfig(
+        response_mime_type="application/json",
+        response_schema=response_schema,
+        max_output_tokens=1500,
+        thinking_config=thinking_config,
+    )
 
 
 def _serialize_workouts_for_prompt(workouts: list[DBWorkout]) -> list[dict]:
@@ -147,20 +226,22 @@ def analyze_workouts(
         .all()
     )
 
-    if not workouts:
+    if len(workouts) < MIN_WORKOUTS_FOR_ANALYSIS:
         detail = (
-            "Analiz yapabilmek için önce en az bir antrenman kaydı eklemelisiniz."
+            f"Analiz yapabilmek için önce en az {MIN_WORKOUTS_FOR_ANALYSIS} antrenman kaydı eklemelisiniz."
             if request.language == "tr"
-            else "Please log at least one workout before requesting an AI analysis."
+            else f"Please log at least {MIN_WORKOUTS_FOR_ANALYSIS} workouts before requesting an AI analysis."
         )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=detail,
         )
 
-    _check_ai_quota(user, db)
-
+    _check_ai_quota(user, db, require_pro=False)
+    _assert_cooldown_elapsed(user)
     client, model_name = _get_gemini_client_and_model(request.language)
+    _stamp_ai_request(user, db)
+
     workout_records = _serialize_workouts_for_prompt(workouts)
     target_language = "Turkish (Türkçe)" if request.language == "tr" else "English"
 
@@ -193,11 +274,7 @@ Requirements:
         response = client.models.generate_content(
             model=model_name,
             contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=AIAnalyzeResponse,
-                temperature=0.4,
-            ),
+            config=_build_generation_config(model_name, AIAnalyzeResponse),
         )
         result = _parse_structured_response(response.text, AIAnalyzeResponse)
     except HTTPException:
@@ -224,7 +301,10 @@ def generate_workout_plan(
     current_user_id: int = Depends(get_current_user_id),
 ):
     user = _get_user_or_404(db, current_user_id)
-    _check_ai_quota(user, db)
+    _check_ai_quota(user, db, require_pro=True)
+    _assert_cooldown_elapsed(user)
+    client, model_name = _get_gemini_client_and_model(request.language)
+    _stamp_ai_request(user, db)
 
     recent_workouts = (
         db.query(DBWorkout)
@@ -234,7 +314,6 @@ def generate_workout_plan(
         .all()
     )
 
-    client, model_name = _get_gemini_client_and_model(request.language)
     workout_records = _serialize_workouts_for_prompt(recent_workouts)
     target_language = "Turkish (Türkçe)" if request.language == "tr" else "English"
 
@@ -285,11 +364,7 @@ Requirements:
         response = client.models.generate_content(
             model=model_name,
             contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=AIGeneratePlanResponse,
-                temperature=0.5,
-            ),
+            config=_build_generation_config(model_name, AIGeneratePlanResponse),
         )
         result = _parse_structured_response(response.text, AIGeneratePlanResponse)
     except HTTPException:

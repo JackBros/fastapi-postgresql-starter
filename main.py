@@ -13,6 +13,9 @@ def run_safe_migrations() -> None:
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_pro BOOLEAN NOT NULL DEFAULT FALSE",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS ai_usage_count INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS ai_usage_date DATE",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_daily_ai_count INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_daily_ai_date DATE",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_ai_request_at TIMESTAMPTZ",
         "ALTER TABLE workouts ADD COLUMN IF NOT EXISTS muscle_group VARCHAR NOT NULL DEFAULT 'General'",
         "ALTER TABLE workouts ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
     ]

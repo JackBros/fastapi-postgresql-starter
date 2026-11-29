@@ -24,6 +24,9 @@ class DBUser(Base):
     is_pro = Column(Boolean, default=False, nullable=False)
     ai_usage_count = Column(Integer, default=0, nullable=False)
     ai_usage_date = Column(Date, nullable=True)
+    pro_daily_ai_count = Column(Integer, default=0, nullable=False)
+    pro_daily_ai_date = Column(Date, nullable=True)
+    last_ai_request_at = Column(DateTime(timezone=True), nullable=True)
 
     workouts = relationship(
         "DBWorkout",
